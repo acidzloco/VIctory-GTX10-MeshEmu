@@ -11,9 +11,9 @@ Software **Mesh Shader emulation proxy** (`Compute + Vertex` via custom `d3d12.d
 | **CPU** | AMD Ryzen 5 2600 (6 Cores / 12 Threads) |
 | **GPU** | NVIDIA GeForce GTX 1070 (8 GB GDDR5 — Pascal) |
 | **RAM** | 16 GB DDR4 (+ 32 GB SSD Pagefile) |
-| **OS** | Windows 10 / 11 (64-bit) with latest NVIDIA Drivers (SM 6.6) |
+| **OS** | Windows 11 (64-bit) with latest NVIDIA Drivers (SM 6.6) |
 | **Profile / Res** | Xbox Series S (`1280x720`, DLSS OFF, Lighting/Reflections OFF) |
-| **Performance** | **~4–6 FPS** (full world geometry rendered, stable outdoor walking) |
+| **Performance** | **~2–5 FPS** (full world geometry rendered, stable outdoor walking) |
 
 ---
 
