@@ -751,7 +751,14 @@ static bool BuildEmu(EmuPso* e, ID3D12Device2* dev, const char** why) {
     hr = ORIG(t_devCreatePipelineState, dev, HRESULT(STDMETHODCALLTYPE*)(ID3D12Device2*, const D3D12_PIPELINE_STATE_STREAM_DESC*,
                                                                        REFIID, void**))(dev, &nd, IID_PPV_ARGS(&gfx));
     if (FAILED(hr)) {
-        { std::lock_guard<std::mutex> lk(s_badMu); s_badPso.insert(psoKey); } Log("emulated graphics PSO for ms=%s ps=%s%s failed %08x", e->ms.c_str(), e->ps.c_str(),
+        // A precached conversion skips convert.py's VS/PS linkage check, so this failure is the
+        // expected one; the per-pair conversion requested below is its repair. Do not lock the
+        // key out first, or the late build is refused before it has had a chance to run.
+        if (!precached) {
+            std::lock_guard<std::mutex> lk(s_badMu);
+            s_badPso.insert(psoKey);
+        }
+        Log("emulated graphics PSO for ms=%s ps=%s%s failed %08x", e->ms.c_str(), e->ps.c_str(),
             precached ? " (precached)" : "", hr);
         cs->Release();
         precacheFailed();
