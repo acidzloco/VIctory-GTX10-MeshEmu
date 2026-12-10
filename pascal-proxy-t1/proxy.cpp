@@ -12,6 +12,8 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <thread>
+#include <condition_variable>
+#include <deque>
 #include <vector>
 
 #include "nullvs.h"
@@ -865,6 +867,7 @@ static bool GetBaryGs(const EmuPso* e, const std::vector<char>& vsBytes, std::ve
 
 // Build the emulation pipelines for e from the cache. Returns false (with reason) if not possible yet.
 static bool BuildEmu(EmuPso* e, ID3D12Device2* dev, const char** why) {
+    ULONGLONG tb0 = GetTickCount64(), tbCs = 0, tbGs = 0, tbGfx = 0;
     std::vector<char> csBytes, vsBytes, metaBytes;
     std::wstring cache = g_dir + L"cache\\";
     if (e->amplification) { *why = "amplification shader"; return false; }
@@ -901,7 +904,9 @@ static bool BuildEmu(EmuPso* e, ID3D12Device2* dev, const char** why) {
     ID3D12PipelineState *cs = nullptr, *gfx = nullptr;
     static std::mutex s_badMu; static std::unordered_set<std::string> s_badPso; std::string psoKey = e->ms + ":" + e->ps;
     { std::lock_guard<std::mutex> lk(s_badMu); if (s_badPso.count(psoKey)) { *why = "graphics PSO failed before"; return false; } }
+    ULONGLONG tc = GetTickCount64();
     HRESULT hr = dev->CreateComputePipelineState(&cd, IID_PPV_ARGS(&cs));
+    tbCs = GetTickCount64() - tc;
     if (FAILED(hr)) {
         Log("CreateComputePipelineState for ms=%s%s failed %08x", e->ms.c_str(), precached ? " (precached)" : "", hr);
         precacheFailed();
@@ -917,7 +922,10 @@ static bool BuildEmu(EmuPso* e, ID3D12Device2* dev, const char** why) {
     // (a missing draw beats a device removal).
     std::vector<char> gsBytes;
     if (!g_noBaryGs && PsReadsLarpBary(e->psBytes)) {
-        if (!GetBaryGs(e, vsBytes, gsBytes)) {
+        ULONGLONG tg = GetTickCount64();
+        bool gsOk = GetBaryGs(e, vsBytes, gsBytes);
+        tbGs = GetTickCount64() - tg;
+        if (!gsOk) {
             cs->Release();
             *why = "bary GS unavailable";
             return false;
@@ -926,6 +934,7 @@ static bool BuildEmu(EmuPso* e, ID3D12Device2* dev, const char** why) {
     }
     b.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY, D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
     auto nd = b.desc();
+    ULONGLONG tf = GetTickCount64();
     hr = ORIG(t_devCreatePipelineState, dev, HRESULT(STDMETHODCALLTYPE*)(ID3D12Device2*, const D3D12_PIPELINE_STATE_STREAM_DESC*,
                                                                        REFIID, void**))(dev, &nd, IID_PPV_ARGS(&gfx));
     if (FAILED(hr)) {
@@ -943,6 +952,10 @@ static bool BuildEmu(EmuPso* e, ID3D12Device2* dev, const char** why) {
         *why = "graphics PSO failed";
         return false;
     }
+    tbGfx = GetTickCount64() - tf;
+    if (GetTickCount64() - tb0 >= 100)
+        LOG_N(400, "slow build %llu ms (cs %llu, bary gs %llu, graphics %llu) ms=%s ps=%s%s",
+              GetTickCount64() - tb0, tbCs, tbGs, tbGfx, e->ms.c_str(), e->ps.c_str(), gsBytes.empty() ? "" : " +gs");
     if (precached) LOG_N(50, "ms=%s ps=%s: precached conversion", e->ms.c_str(), e->ps.c_str());
     e->maxPrims = mp;
     e->maxGroups = maxGroups;
@@ -971,7 +984,66 @@ static bool BuildEmu(EmuPso* e, ID3D12Device2* dev, const char** why) {
 
 // Called at draw time for pipelines that are not ready: retry every few seconds (the background converter
 // may have produced the shaders since).
+// Async builds (default; MESHEMU_SYNC_BUILD=1 for the old way). Building an emulated pipeline compiles a cs and a
+// graphics pipeline in the driver, 0.3-3.3 s for the big ones on a GTX 1080 Ti, and it ran inside the app's
+// CreatePipelineState or its first draw: LARP logged "a draw or dispatch waited for its pipeline in play" for that
+// long, a freeze on the highway. Now a pool of background threads builds; until a pipeline is ready its draws are
+// skipped (brief pop-in instead of a freeze).
+static bool g_syncBuild = false;
+static std::mutex g_buildMu;
+static std::condition_variable g_buildCv;
+static std::deque<EmuPso*> g_buildQ;
+static std::atomic<int> g_buildThreads{0};
+static void BuildWorker();
+
+static void QueueBuild(EmuPso* e) {
+    bool expected = false;
+    if (!e->building.compare_exchange_strong(expected, true)) return;  // queued or building already
+    {
+        std::lock_guard<std::mutex> lk(g_buildMu);
+        g_buildQ.push_back(e);
+    }
+    if (g_buildThreads.load() == 0) {
+        int want = 2;
+        int zero = 0;
+        if (g_buildThreads.compare_exchange_strong(zero, want))
+            for (int i = 0; i < want; i++) std::thread(BuildWorker).detach();
+    }
+    g_buildCv.notify_one();
+}
+
+static void BuildWorker() {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    for (;;) {
+        EmuPso* e;
+        {
+            std::unique_lock<std::mutex> lk(g_buildMu);
+            g_buildCv.wait(lk, [] { return !g_buildQ.empty(); });
+            e = g_buildQ.front();
+            g_buildQ.pop_front();
+        }
+        ULONGLONG t0 = GetTickCount64();
+        bool ok = false;
+        const char* why = "";
+        ID3D12Device2* d2 = nullptr;
+        if (g_emu_dev() && SUCCEEDED(g_emu_dev()->QueryInterface(IID_PPV_ARGS(&d2)))) {
+            ok = BuildEmu(e, d2, &why);
+            d2->Release();
+        } else {
+            why = "no device yet";
+        }
+        ULONGLONG ms = GetTickCount64() - t0;
+        if (ok && ms >= 100) LOG_N(300, "async build of ms=%s ps=%s took %llu ms", e->ms.c_str(), e->ps.c_str(), ms);
+        if (!ok) e->nextTry = GetTickCount64() + 3000;
+        e->building = false;
+    }
+}
+
 static bool TryLateBuild(EmuPso* e) {
+    if (!g_syncBuild) {
+        if (GetTickCount64() >= e->nextTry.load()) QueueBuild(e);
+        return false;
+    }
     ULONGLONG now = GetTickCount64();
     if (now < e->nextTry.load()) return false;
     bool expected = false;
@@ -1173,15 +1245,20 @@ static HRESULT STDMETHODCALLTYPE Hk_CreatePipelineState(ID3D12Device2* self, con
     HRESULT hr = orig(self, &nd, riid, out);
 
     const char* why = "";
-    bool have = SUCCEEDED(hr) && BuildEmu(e, self, &why);
+    bool have = false;
+    if (SUCCEEDED(hr) && g_syncBuild) have = BuildEmu(e, self, &why);
+    else if (SUCCEEDED(hr)) why = "queued (async build)";
     LOG_N(400, "mesh PSO ms=%s ps=%s as=%s -> %s%s %08x", e->ms.c_str(), e->ps.c_str(), as.c_str(),
           have ? "emulated" : "null: ", why, hr);
     if (SUCCEEDED(hr) && out && *out) {
         ID3D12PipelineState* pso = nullptr;
         if (SUCCEEDED(((IUnknown*)*out)->QueryInterface(IID_PPV_ARGS(&pso)))) {
-            std::unique_lock<std::shared_mutex> lk(g_psoMu);
-            g_emuPso[pso] = e;
+            {
+                std::unique_lock<std::shared_mutex> lk(g_psoMu);
+                g_emuPso[pso] = e;
+            }
             pso->Release();
+            if (!g_syncBuild) QueueBuild(e);
         }
     } else {
         delete e;
@@ -2535,6 +2612,10 @@ static void Init(HMODULE self) {
     if (GetEnvironmentVariableA("MESHEMU_WATCH_PS", list, sizeof list) < sizeof list) g_watchPs = list;
     list[0] = 0;
     if (GetEnvironmentVariableA("MESHEMU_SKIP_PS", list, sizeof list) < sizeof list) g_skipPs = list;
+    wchar_t sb[8] = {};
+    // Async is opt-in (MESHEMU_ASYNC_BUILD=1): skipping draws until their pipeline is ready hung the GPU
+    // (0x887A0006) at the same point twice, ~1m40 into play; LARP itself waits for its pipelines instead.
+    g_syncBuild = !(GetEnvironmentVariableW(L"MESHEMU_ASYNC_BUILD", sb, 8) && sb[0] == L'1');
     wchar_t bat[8] = {};
     g_batch = GetEnvironmentVariableW(L"MESHEMU_BATCH", bat, 8) && bat[0] >= L'1' && bat[0] <= L'3';
     g_batchDirect = bat[0] != L'3';
@@ -2547,8 +2628,8 @@ static void Init(HMODULE self) {
     wchar_t nogs[8] = {};
     g_noBaryGs = GetEnvironmentVariableW(L"MESHEMU_NO_BARY_GS", nogs, 8) && nogs[0] == L'1';
     Log("meshemu loaded (T1 instrumented build + bary GS), real d3d12 at %p; MESHEMU_SKIP=%d WATCH_PS=%s SKIP_PS=%s "
-        "NO_BARY_GS=%d BATCH=%d (direct %d, indirect %d)", g_real, (int)g_skipAll, g_watchPs.c_str(), g_skipPs.c_str(),
-        (int)g_noBaryGs, (int)g_batch, (int)g_batchDirect, (int)g_batchIndirect);
+        "NO_BARY_GS=%d BATCH=%d (direct %d, indirect %d) SYNC_BUILD=%d", g_real, (int)g_skipAll, g_watchPs.c_str(), g_skipPs.c_str(),
+        (int)g_noBaryGs, (int)g_batch, (int)g_batchDirect, (int)g_batchIndirect, (int)g_syncBuild);
 }
 
 BOOL WINAPI DllMain(HMODULE mod, DWORD reason, LPVOID) {
