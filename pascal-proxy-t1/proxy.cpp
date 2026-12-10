@@ -2595,13 +2595,18 @@ static void Init(HMODULE self) {
     CreateDirectoryW((dir + L"cache").c_str(), nullptr);
     g_log = _wfsopen((dir + L"meshemu.log").c_str(), L"w", _SH_DENYWR);
 
-    wchar_t sys[MAX_PATH];
+    // MESHEMU_NEXT_D3D12: chain to another d3d12 proxy (e.g. OpenShaderBridge's shim, which then loads the
+    // system one) instead of the system d3d12.dll.
+    wchar_t sys[MAX_PATH], next[MAX_PATH] = {};
     GetSystemDirectoryW(sys, MAX_PATH);
-    g_real = LoadLibraryW((std::wstring(sys) + L"\\d3d12.dll").c_str());
+    std::wstring realPath = std::wstring(sys) + L"\\d3d12.dll";
+    if (GetEnvironmentVariableW(L"MESHEMU_NEXT_D3D12", next, MAX_PATH) && next[0]) realPath = next;
+    g_real = LoadLibraryExW(realPath.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
     if (!g_real) {
-        Log("failed to load system d3d12.dll (%lu)", GetLastError());
+        Log("failed to load %ls (%lu)", realPath.c_str(), GetLastError());
         return;
     }
+    if (next[0]) Log("chained: next d3d12 is %ls", realPath.c_str());
     for (int i = 0; i < 18; i++) p_tbl[i] = (void*)GetProcAddress(g_real, kExports[i]);
     g_realCreateDevice = (PFN_D3D12_CREATE_DEVICE)GetProcAddress(g_real, "D3D12CreateDevice");
     g_realCreateRsDeserializer = (PFN_D3D12_CREATE_VERSIONED_ROOT_SIGNATURE_DESERIALIZER)p_tbl[7];
