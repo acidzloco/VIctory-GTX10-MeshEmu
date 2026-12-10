@@ -15,6 +15,9 @@
 #include <vector>
 
 #include "nullvs.h"
+#include "clampargs.h"
+#include <cctype>
+#include <algorithm>
 
 // ---------------------------------------------------------------------------------------------
 // Export forwarding
@@ -540,6 +543,7 @@ struct EmuPso {
     UINT maxPrims = 0;
     UINT maxGroups = 0;                 // groups that fit in scratch (see converter, ABI v2)
     UINT idxRegion = 0;                 // bytes of the index region at the start of scratch
+    UINT idxGroupBytes = 0, vtxGroupBytes = 0;  // per group (MESHEMU_BATCH); 0 = layout not understood, never batched
     int emuUav = -1, emuSrv = -1, emuArgs = -1, emuOff = -1;  // root parameter indices in rs
     std::string ms, ps;
     std::vector<char> baseStream;       // app subobjects minus MS/AS/PS/VS/CACHED_PSO/topology
@@ -696,6 +700,169 @@ static void DumpMeshPipeline(const StreamView& sv, const std::string& ms, const 
     if (WriteFileBytes(dump + Widen(pair), "", 0)) RequestConvert();
 }
 
+// ---------------------------------------------------------------------------------------------
+// Barycentrics GS (Pascal fix, 10 Dec 2026). LARP rewrites SV_Barycentrics to a LARPBARY input on GPUs without
+// barycentrics and, for VS pipelines, adds a GS that writes it; its pixel shaders may also read per-vertex
+// attributes with attributeAtVertex, which on Pascal only works behind a GS. The converted VS here leaves
+// LARPBARY at 0 and the pair has no GS: wrong weights, and an SM fault at address 0 (GTX 1080 Ti, Aftermath:
+// fragment @ +0x578). For a pixel shader that reads LARPBARY, the emulated pipeline gets LARP's own
+// barycentrics GS (larp_shader::emit::barycentrics_emulation_gs, via tools\larp-bary-gs.exe): VS outputs in at
+// their registers, the PS's inputs out at its registers, LARPBARY = (1,0,0), (0,1,0), (0,0,1) at the corners.
+// Kept in cache\gs\<vs id>_<ps id>.gs12.dxil. MESHEMU_NO_BARY_GS=1 turns it off.
+// ---------------------------------------------------------------------------------------------
+
+static bool g_noBaryGs = false;
+static std::mutex g_gsMu;
+
+static bool PsReadsLarpBary(const std::vector<char>& ps) {
+    static const char kName[] = "LARPBARY";
+    const size_t n = sizeof(kName) - 1;
+    if (ps.size() < n) return false;
+    for (size_t i = 0; i + n <= ps.size(); i++)
+        if (memcmp(ps.data() + i, kName, n) == 0) return true;
+    return false;
+}
+
+// A DXIL signature element (ISG1/OSG1 part: u32 count, u32 offset, then 32-byte elements).
+struct SigEl {
+    std::string name;
+    UINT index = 0, sv = 0, reg = 0;
+};
+
+static bool ParseSig(const std::vector<char>& dxil, const char fourcc[4], std::vector<SigEl>& out) {
+    out.clear();
+    auto u32 = [&](size_t o) -> UINT {
+        UINT v = 0;
+        if (o + 4 <= dxil.size()) memcpy(&v, dxil.data() + o, 4);
+        return v;
+    };
+    if (dxil.size() < 32 || memcmp(dxil.data(), "DXBC", 4) != 0) return false;
+    UINT parts = u32(28);
+    for (UINT i = 0; i < parts; i++) {
+        size_t po = u32(32 + 4 * i);
+        if (po + 8 > dxil.size() || memcmp(dxil.data() + po, fourcc, 4) != 0) continue;
+        size_t d = po + 8;  // part data
+        UINT count = u32(d), first = u32(d + 4);
+        for (UINT k = 0; k < count; k++) {
+            size_t e = d + first + 32 * k;
+            if (e + 32 > dxil.size()) return false;
+            SigEl el;
+            size_t no = d + u32(e + 4);
+            while (no < dxil.size() && dxil[no]) el.name += (char)toupper((unsigned char)dxil[no++]);
+            el.index = u32(e + 8);
+            el.sv = u32(e + 12);
+            el.reg = u32(e + 20);
+            out.push_back(el);
+        }
+        return true;
+    }
+    return false;
+}
+
+static const SigEl* FindSig(const std::vector<SigEl>& sig, const std::string& name, UINT index) {
+    for (auto& e : sig)
+        if (e.index == index && e.name == name) return &e;
+    return nullptr;
+}
+
+// GS inputs at the VS's output registers, and every PS input the GS gives at the PS's register.
+static bool CheckGsLinks(const std::vector<char>& gs, const std::vector<char>& vs, const std::vector<char>& ps,
+                         std::string& why) {
+    std::vector<SigEl> vsOut, psIn, gin, gout;
+    if (!ParseSig(vs, "OSG1", vsOut) || !ParseSig(ps, "ISG1", psIn) || !ParseSig(gs, "ISG1", gin) ||
+        !ParseSig(gs, "OSG1", gout)) {
+        why = "signatures unreadable";
+        return false;
+    }
+    char b[200];
+    for (auto& e : gin) {
+        const SigEl* v = FindSig(vsOut, e.name, e.index);
+        if (!v || v->reg != e.reg) {
+            snprintf(b, sizeof b, "GS input %s%u at %u, VS has %d", e.name.c_str(), e.index, e.reg, v ? (int)v->reg : -1);
+            why = b;
+            return false;
+        }
+    }
+    for (auto& e : psIn) {
+        const SigEl* g = FindSig(gout, e.name, e.index);
+        if (!g) continue;  // rasteriser values (SV_IsFrontFace, ...)
+        if (g->reg != e.reg) {
+            snprintf(b, sizeof b, "PS input %s%u at %u, GS gives %u", e.name.c_str(), e.index, e.reg, g->reg);
+            why = b;
+            return false;
+        }
+    }
+    return true;
+}
+
+// Runs tools\larp-bary-gs.exe <vs> <ps> <out> (output to convert.log). Returns the exit code (~0u if not run).
+static DWORD RunBaryGsTool(const std::wstring& vs, const std::wstring& ps, const std::wstring& out) {
+    std::wstring tools = g_dir + L"tools\\";
+    std::wstring exe = tools + L"larp-bary-gs.exe";
+    if (GetFileAttributesW(exe.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        LOG_N(1, "no tools\\larp-bary-gs.exe next to the proxy: pipelines whose pixel shader reads LARPBARY are skipped");
+        return ~0u;
+    }
+    std::wstring cmd = L"\"" + exe + L"\" \"" + vs + L"\" \"" + ps + L"\" \"" + out + L"\"";
+    SECURITY_ATTRIBUTES sa = {sizeof(sa), nullptr, TRUE};
+    HANDLE logf = CreateFileW((g_dir + L"convert.log").c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
+                              OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    STARTUPINFOW si = {sizeof(si)};
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdOutput = si.hStdError = logf;
+    PROCESS_INFORMATION pi = {};
+    DWORD code = ~0u;
+    if (CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, tools.c_str(), &si, &pi)) {
+        WaitForSingleObject(pi.hProcess, 30000);
+        GetExitCodeProcess(pi.hProcess, &code);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    } else {
+        Log("could not start larp-bary-gs (%lu): %ls", GetLastError(), cmd.c_str());
+    }
+    if (logf != INVALID_HANDLE_VALUE) CloseHandle(logf);
+    return code;
+}
+
+// The bary GS for the pair (by VS id and PS id), from the cache or built now.
+static bool GetBaryGs(const EmuPso* e, const std::vector<char>& vsBytes, std::vector<char>& gs) {
+    std::string vsId = ShaderId(D3D12_SHADER_BYTECODE{vsBytes.data(), vsBytes.size()});
+    std::string psId = ShaderId(D3D12_SHADER_BYTECODE{e->psBytes.data(), e->psBytes.size()});
+    std::string key = vsId + "_" + psId;
+    std::wstring dir = g_dir + L"cache\\gs\\";
+    std::wstring path = dir + Widen(key) + L".gs12.dxil";
+    std::lock_guard<std::mutex> lk(g_gsMu);
+    static std::unordered_set<std::string> s_failed;  // GSes that could not be made: not retried
+    if (s_failed.count(key)) return false;
+    std::string why;
+    if (ReadFileBytes(path, gs) && CheckGsLinks(gs, vsBytes, e->psBytes, why)) return true;
+    CreateDirectoryW(dir.c_str(), nullptr);
+    std::wstring tmp = dir + L"tmp_" + std::to_wstring(GetCurrentThreadId());
+    ULONGLONG t0 = GetTickCount64();
+    bool ok = WriteFileBytes(tmp + L".vs", vsBytes.data(), vsBytes.size()) &&
+              WriteFileBytes(tmp + L".ps", e->psBytes.data(), e->psBytes.size());
+    DWORD code = ok ? RunBaryGsTool(tmp + L".vs", tmp + L".ps", tmp + L".gs") : ~0u;
+    ok = code == 0 && ReadFileBytes(tmp + L".gs", gs);
+    DeleteFileW((tmp + L".vs").c_str());
+    DeleteFileW((tmp + L".ps").c_str());
+    DeleteFileW((tmp + L".gs").c_str());
+    if (!ok) {
+        s_failed.insert(key);
+        LOG_N(50, "bary GS for ms=%s ps=%s not made (larp-bary-gs exit %ld, see convert.log)", e->ms.c_str(),
+              e->ps.c_str(), (long)code);
+        return false;
+    }
+    if (!CheckGsLinks(gs, vsBytes, e->psBytes, why)) {
+        s_failed.insert(key);
+        LOG_N(50, "bary GS for ms=%s ps=%s does not link: %s", e->ms.c_str(), e->ps.c_str(), why.c_str());
+        return false;
+    }
+    WriteFileBytes(path, gs.data(), gs.size());
+    LOG_N(600, "bary GS built for ms=%s ps=%s (%s), %llu ms", e->ms.c_str(), e->ps.c_str(), key.c_str(),
+          (unsigned long long)(GetTickCount64() - t0));
+    return true;
+}
+
 // Build the emulation pipelines for e from the cache. Returns false (with reason) if not possible yet.
 static bool BuildEmu(EmuPso* e, ID3D12Device2* dev, const char** why) {
     std::vector<char> csBytes, vsBytes, metaBytes;
@@ -746,6 +913,17 @@ static bool BuildEmu(EmuPso* e, ID3D12Device2* dev, const char** why) {
     if (!e->psBytes.empty())
         b.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, D3D12_SHADER_BYTECODE{e->psBytes.data(), e->psBytes.size()});
     b.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS, D3D12_SHADER_BYTECODE{vsBytes.data(), vsBytes.size()});
+    // Pascal: a pixel shader that reads LARPBARY needs the bary GS; without it the pair is not drawn at all
+    // (a missing draw beats a device removal).
+    std::vector<char> gsBytes;
+    if (!g_noBaryGs && PsReadsLarpBary(e->psBytes)) {
+        if (!GetBaryGs(e, vsBytes, gsBytes)) {
+            cs->Release();
+            *why = "bary GS unavailable";
+            return false;
+        }
+        b.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS, D3D12_SHADER_BYTECODE{gsBytes.data(), gsBytes.size()});
+    }
     b.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY, D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
     auto nd = b.desc();
     hr = ORIG(t_devCreatePipelineState, dev, HRESULT(STDMETHODCALLTYPE*)(ID3D12Device2*, const D3D12_PIPELINE_STATE_STREAM_DESC*,
@@ -769,6 +947,17 @@ static bool BuildEmu(EmuPso* e, ID3D12Device2* dev, const char** why) {
     e->maxPrims = mp;
     e->maxGroups = maxGroups;
     e->idxRegion = idxRegion;
+    // Scratch layout (ABI v10, see the cs prologue): indices at g * mp * 12, vertices at idxRegion + g * mv * rowBytes,
+    // DrawIndexed arguments at kScratchCap. Batching places several draws at shifted bases, so it needs the per-group
+    // sizes; a layout that does not add up is never batched.
+    {
+        unsigned long long ig = 12ull * mp, vg = (unsigned long long)mv * rowBytes;
+        bool sane = ig && vg && ig * maxGroups <= idxRegion && idxRegion + vg * maxGroups <= (256ull << 20);
+        e->idxGroupBytes = sane ? (UINT)ig : 0;
+        e->vtxGroupBytes = sane ? (UINT)vg : 0;
+        if (!sane) LOG_N(20, "ms=%s ps=%s: scratch layout mv=%u mp=%u row=%u groups=%u idx=%u not understood; not batched",
+                         e->ms.c_str(), e->ps.c_str(), mv, mp, rowBytes, maxGroups, idxRegion);
+    }
     e->emuSrv = ri->emuSrv;
     e->emuUav = ri->emuUav;
     e->emuArgs = ri->emuArgs;
@@ -1095,8 +1284,34 @@ struct BindState {
     }
 };
 
+// MESHEMU_BATCH: a direct DispatchMesh waiting to be recorded. Its cs and draw use scratch at `base`.
+struct BatchItem {
+    EmuPso* e = nullptr;
+    UINT snap = 0;  // the app's graphics root arguments at the call: ClState::snaps[snap]
+    UINT n[3] = {}, o[3] = {};
+    D3D12_GPU_VIRTUAL_ADDRESS dims = 0;  // direct: the sizes in the upload ring; indirect: the cut copy in g_emu.args
+    UINT64 base = 0;
+    bool indirect = false;
+    D3D12_GPU_VIRTUAL_ADDRESS src = 0;   // indirect: the app's argument record
+    UINT64 argsOff = 0;                  // indirect: offset of the cut copy in g_emu.args
+    UINT cap = 0;                        // indirect: groups that fit at base
+    bool hasStencil = false;
+    UINT stencil = 0;
+};
+
 struct ClState {
     ID3D12PipelineState* pso = nullptr;
+    std::vector<BatchItem> batch;
+    std::vector<std::pair<UINT64, UINT64>> used;  // scratch ranges [a, b) the batch occupies
+    UINT64 nextBase = 0;  // where AllocBase looks first: just past the last draw it placed
+    // Snapshots of gfx for the held draws: a new one only when gfx changed since the last (gfxVer), and the slots
+    // are reused between batches, so a run of draws with the same arguments costs no copies or allocations.
+    std::vector<BindState> snaps;
+    UINT nSnaps = 0;
+    uint64_t gfxVer = 1, snapVer = 0;
+    D3D12_RESOURCE_STATES argsState = D3D12_RESOURCE_STATE_COMMON;  // g_emu.args in this list
+    bool hasStencil = false;
+    UINT stencil = 0;
     D3D12_PRIMITIVE_TOPOLOGY topo = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
     bool hasIb = false;
     D3D12_INDEX_BUFFER_VIEW ib = {};
@@ -1117,6 +1332,14 @@ struct ClState {
         gfx.reset(nullptr);
         cmp.reset(nullptr);
         scratchState = D3D12_RESOURCE_STATE_COMMON;
+        batch.clear();
+        used.clear();
+        nextBase = 0;
+        nSnaps = 0;
+        snapVer = 0;
+        gfxVer++;
+        argsState = D3D12_RESOURCE_STATE_COMMON;
+        hasStencil = false;
     }
 };
 
@@ -1152,9 +1375,17 @@ static HRESULT STDMETHODCALLTYPE Hk_ClReset(List* self, ID3D12CommandAllocator* 
     return ORIG(t_clReset, self, decltype(&Hk_ClReset))(self, alloc, pso);
 }
 
+static void FlushIfPending(List* self, int why);
+static void FlushBatch(List* self, ClState* s, int why);
 static void STDMETHODCALLTYPE Hk_ClClearState(List* self, ID3D12PipelineState* pso) {
-    Cl(self)->trace(11);
-    Cl(self)->reset(pso);
+    FlushIfPending(self, 11);
+    ClState* cs = Cl(self);
+    cs->trace(11);
+    // ClearState resets bindings, not resource states: keep what the emulation buffers are in.
+    D3D12_RESOURCE_STATES ss = cs->scratchState, as = cs->argsState;
+    cs->reset(pso);
+    cs->scratchState = ss;
+    cs->argsState = as;
     ORIG(t_clClearState, self, decltype(&Hk_ClClearState))(self, pso);
 }
 
@@ -1165,13 +1396,15 @@ static void STDMETHODCALLTYPE Hk_ClSetPipelineState(List* self, ID3D12PipelineSt
 }
 
 static void STDMETHODCALLTYPE Hk_ClSetComputeRootSignature(List* self, ID3D12RootSignature* rs) {
-    Cl(self)->cmp.reset(rs);
+    // Setting the root signature that is already set keeps its arguments (D3D12): only a new one starts afresh.
+    if (Cl(self)->cmp.rs != rs) Cl(self)->cmp.reset(rs);
     Cl(self)->trace(29);
     ORIG(t_clSetComputeRootSignature, self, decltype(&Hk_ClSetComputeRootSignature))(self, rs);
 }
 
 static void STDMETHODCALLTYPE Hk_ClSetGraphicsRootSignature(List* self, ID3D12RootSignature* rs) {
-    Cl(self)->gfx.reset(rs);
+    if (Cl(self)->gfx.rs != rs) Cl(self)->gfx.reset(rs);
+    Cl(self)->gfxVer++;
     Cl(self)->trace(30);
     ORIG(t_clSetGraphicsRootSignature, self, decltype(&Hk_ClSetGraphicsRootSignature))(self, rs);
 }
@@ -1180,6 +1413,7 @@ static void STDMETHODCALLTYPE Hk_ClSetGraphicsRootSignature(List* self, ID3D12Ro
 #define ROOT_SETTER(Name, slot, isGfx, Params, Record, Call)                                       \
     static void STDMETHODCALLTYPE Name Params {                                                    \
         BindState& bs = isGfx ? Cl(self)->gfx : Cl(self)->cmp;                                     \
+        if (isGfx) Cl(self)->gfxVer++;                                                             \
         Cl(self)->trace(slot);                                                                     \
         Record;                                                                                    \
         ((decltype(&Name))OrigFor(t_clSetRoot[slot - 31], self))Call;                              \
@@ -1209,6 +1443,15 @@ static void STDMETHODCALLTYPE Hk_ClIASetPrimitiveTopology(List* self, D3D12_PRIM
     ORIG(t_clIASetPrimitiveTopology, self, decltype(&Hk_ClIASetPrimitiveTopology))(self, t);
 }
 
+static SlotTab t_clOMSetStencilRef;
+static void STDMETHODCALLTYPE Hk_ClOMSetStencilRef(List* self, UINT ref) {
+    ClState* s = Cl(self);
+    s->trace(24);
+    s->hasStencil = true;
+    s->stencil = ref;
+    ORIG(t_clOMSetStencilRef, self, decltype(&Hk_ClOMSetStencilRef))(self, ref);
+}
+
 static void STDMETHODCALLTYPE Hk_ClIASetIndexBuffer(List* self, const D3D12_INDEX_BUFFER_VIEW* v) {
     ClState* s = Cl(self);
     s->trace(43);
@@ -1227,12 +1470,19 @@ static void STDMETHODCALLTYPE Hk_ClExecuteIndirect(List* self, ID3D12CommandSign
 
 constexpr UINT64 kScratchCap = 256ull << 20;  // usable scratch (must match convert.py); groups beyond it are dropped
 constexpr UINT64 kScratchTrash = 1ull << 20;  // writes of dropped groups land here
+static UINT64 g_batchSpan = 192ull << 20;      // MESHEMU_BATCH: extra scratch so batched draws get bases up to this
+                                               // (MESHEMU_BATCH_MB, default 192)
+constexpr UINT kArgsSlots = 1 << 16;          // MESHEMU_BATCH: cut copies of indirect argument records (16 bytes each)
+constexpr UINT64 kItemBudget = 8ull << 20;    // MESHEMU_BATCH: scratch bytes an indirect draw may use (caps its groups)
 constexpr UINT64 kDrawArgs = kScratchCap;    // DrawIndexed arguments written by the converted CS (ABI v3)
-constexpr UINT kUploadSlots = 4096;            // dispatch sizes for direct DispatchMesh calls (16 bytes each)
+constexpr UINT kUploadSlots = 1 << 16;         // dispatch sizes for direct DispatchMesh calls (16 bytes each); was 4096,
+                                               // fewer than one frame of draws here (~7000), so sizes were overwritten
 constexpr UINT kStatSlots = 1 << 15;           // draw-size samples (DrawIndexed args copied back)
 constexpr UINT kProfQueries = 1 << 16;         // timestamp ring: 4 slots per emulated draw (3 used)
 constexpr UINT kProfWindow = 8192;             // draws per profile report
 
+static bool g_batch = false;  // MESHEMU_BATCH=1 (direct + indirect), 2 (direct only), 3 (indirect only); see FlushBatch
+static bool g_batchDirect = true, g_batchIndirect = true;
 struct EmuDev {
     std::mutex mu;
     bool tried = false, ok = false;
@@ -1256,6 +1506,12 @@ struct EmuDev {
     const UINT64* qptr = nullptr;
     double ticksPerUs = 1000.0;
     std::atomic<UINT64> profDraws{0};
+    // MESHEMU_BATCH: indirect argument records, cut to the draw's scratch room by clampargs.hlsl.
+    ID3D12Resource* args = nullptr;
+    D3D12_GPU_VIRTUAL_ADDRESS argsVA = 0;
+    std::atomic<UINT> argsHead{0};
+    ID3D12RootSignature* clampRs = nullptr;
+    ID3D12PipelineState* clampPso = nullptr;
 };
 static EmuDev g_emu;
 static ID3D12Device* g_emu_dev() { return g_emu.dev; }
@@ -1288,7 +1544,7 @@ static bool EmuInit(List* list) {
     ID3D12Device* d = nullptr;
     if (FAILED(list->GetDevice(IID_PPV_ARGS(&d)))) return false;
     g_emu.dev = d;
-    g_emu.scratch = MakeBuffer(d, kScratchCap + kScratchTrash);
+    g_emu.scratch = MakeBuffer(d, kScratchCap + kScratchTrash + g_batchSpan);
     g_emu.upload = MakeHeapBuffer(d, D3D12_HEAP_TYPE_UPLOAD, kUploadSlots * 16, D3D12_RESOURCE_STATE_GENERIC_READ);
     g_emu.stats = MakeHeapBuffer(d, D3D12_HEAP_TYPE_READBACK, kStatSlots * sizeof(D3D12_DRAW_INDEXED_ARGUMENTS),
                                  D3D12_RESOURCE_STATE_COPY_DEST);
@@ -1332,6 +1588,21 @@ static bool EmuInit(List* list) {
     if (FAILED(hr = d->CreateCommandSignature(&dsd, nullptr, IID_PPV_ARGS(&g_emu.drawIndexedSig)))) {
         Log("draw-indexed command signature failed %08x", hr);
         return false;
+    }
+    if (g_batch) {
+        g_emu.args = MakeBuffer(d, kArgsSlots * 16ull);
+        if (g_emu.args) {
+            g_emu.args->SetName(L"meshemu batch args");
+            g_emu.argsVA = g_emu.args->GetGPUVirtualAddress();
+        }
+        if (g_emu.args && SUCCEEDED(hr = d->CreateRootSignature(0, kClampArgsCs, sizeof(kClampArgsCs), IID_PPV_ARGS(&g_emu.clampRs)))) {
+            D3D12_COMPUTE_PIPELINE_STATE_DESC cd = {};
+            cd.pRootSignature = g_emu.clampRs;
+            cd.CS = {kClampArgsCs, sizeof(kClampArgsCs)};
+            if (FAILED(hr = d->CreateComputePipelineState(&cd, IID_PPV_ARGS(&g_emu.clampPso)))) g_emu.clampPso = nullptr;
+        }
+        Log("batch: indirect draws %s (clamp pipeline %08x), scratch +%llu MB", g_emu.clampPso ? "batched" : "NOT batched",
+            hr, (unsigned long long)(g_batchSpan >> 20));
     }
     g_emu.ok = true;
     Log("emulation resources ready: scratch %llu MB", (unsigned long long)(kScratchCap >> 20));
@@ -1426,7 +1697,7 @@ static bool EmuReady(List* self, ClState* s, EmuPso* e) {
 
 static void ProfReport(UINT64 firstDraw) {
     // Draws [firstDraw, firstDraw + kProfWindow) were recorded at least kProfWindow draws ago: long done on the GPU.
-    double cs = 0, draw = 0;
+    double cs = 0, draw = 0, clamp = 0;
     UINT64 lo = ~0ull, hi = 0;
     UINT n = 0;
     for (UINT64 i = firstDraw; i < firstDraw + kProfWindow; i++) {
@@ -1434,6 +1705,7 @@ static void ProfReport(UINT64 firstDraw) {
         if (!q[0] || q[1] < q[0] || q[2] < q[1]) continue;
         cs += double(q[1] - q[0]);
         draw += double(q[2] - q[1]);
+        if (q[3] >= q[0] && q[3] <= q[1]) clamp += double(q[3] - q[0]);  // batches with indirect draws
         if (q[0] < lo) lo = q[0];
         if (q[2] > hi) hi = q[2];
         n++;
@@ -1441,9 +1713,11 @@ static void ProfReport(UINT64 firstDraw) {
     if (!n || hi <= lo) return;
     double span = double(hi - lo) / g_emu.ticksPerUs / 1000.0, csMs = cs / g_emu.ticksPerUs / 1000.0,
            drawMs = draw / g_emu.ticksPerUs / 1000.0;
-    Log("profile: %u draws over %.1f ms of GPU time: emulation %.1f ms (%.0f%%) = cs %.1f ms + draw %.1f ms; "
-        "per draw cs %.1f us, draw %.1f us",
-        n, span, csMs + drawMs, 100.0 * (csMs + drawMs) / span, csMs, drawMs, 1000.0 * csMs / n, 1000.0 * drawMs / n);
+    double clampMs = clamp / g_emu.ticksPerUs / 1000.0;
+    Log("profile: %u %s over %.1f ms of GPU time: emulation %.1f ms (%.0f%%) = cs %.1f ms (of which arg clamp %.1f ms) + "
+        "draw %.1f ms; per %s cs %.1f us, draw %.1f us",
+        n, g_batch ? "batches" : "draws", span, csMs + drawMs, 100.0 * (csMs + drawMs) / span, csMs, clampMs, drawMs,
+        g_batch ? "batch" : "draw", 1000.0 * csMs / n, 1000.0 * drawMs / n);
 }
 
 static UINT64 ProfBegin(List* self) {
@@ -1451,7 +1725,7 @@ static UINT64 ProfBegin(List* self) {
     UINT64 d = g_emu.profDraws.fetch_add(1);
     UINT slot = (UINT)((d * 4) % kProfQueries);
     UINT64* q = (UINT64*)g_emu.qptr + slot;
-    q[0] = q[1] = q[2] = 0;  // invalid until the GPU resolves them
+    q[0] = q[1] = q[2] = q[3] = 0;  // invalid until the GPU resolves them
     using EndQueryFn = void(STDMETHODCALLTYPE*)(List*, ID3D12QueryHeap*, D3D12_QUERY_TYPE, UINT);
     ((EndQueryFn)ClVt(self, kClEndQuery))(self, g_emu.qheap, D3D12_QUERY_TYPE_TIMESTAMP, slot);
     if (d % kProfWindow == 0 && d >= 2 * kProfWindow) ProfReport(d - 2 * kProfWindow);
@@ -1464,8 +1738,8 @@ static void ProfMark(List* self, UINT64 slot, UINT i) {
     ((EndQueryFn)ClVt(self, kClEndQuery))(self, g_emu.qheap, D3D12_QUERY_TYPE_TIMESTAMP, (UINT)slot + i);
     if (i == 2) {
         using ResolveFn = void(STDMETHODCALLTYPE*)(List*, ID3D12QueryHeap*, D3D12_QUERY_TYPE, UINT, UINT, ID3D12Resource*, UINT64);
-        ((ResolveFn)ClVt(self, kClResolveQueryData))(self, g_emu.qheap, D3D12_QUERY_TYPE_TIMESTAMP, (UINT)slot, 3,
-                                                     g_emu.qrb, slot * 8);
+        ((ResolveFn)ClVt(self, kClResolveQueryData))(self, g_emu.qheap, D3D12_QUERY_TYPE_TIMESTAMP, (UINT)slot,
+                                                     g_batch ? 4 : 3, g_emu.qrb, slot * 8);
     }
 }
 
@@ -1498,6 +1772,295 @@ static void SampleDrawSize(List* self, EmuPso* e) {
 }
 
 static bool g_skipAll = false;  // MESHEMU_SKIP=1: record no emulation at all (bisect)
+// MESHEMU_WATCH_PS / MESHEMU_SKIP_PS: comma-separated pixel shader ids (ShaderId, 32 hex). A watched pair logs the
+// app's graphics root arguments at each emulated draw (first 300); a skipped pair draws nothing (A/B test for a fault).
+static std::string g_watchPs, g_skipPs;
+
+static bool InList(const std::string& list, const std::string& id) {
+    if (list.empty() || id.empty()) return false;
+    size_t p = 0;
+    while (p <= list.size()) {
+        size_t c = list.find(',', p);
+        if (c == std::string::npos) c = list.size();
+        if (list.compare(p, c - p, id) == 0) return true;
+        p = c + 1;
+    }
+    return false;
+}
+
+static void WatchArgs(ClState* s, EmuPso* e, const char* path, UINT64 n) {
+    if (!InList(g_watchPs, e->ps)) return;
+    static std::atomic<int> calls{0};
+    if (calls.fetch_add(1) >= 300) return;
+    RsInfo* ri = FindRs(e->rs);
+    UINT np = ri ? ri->numParams : (UINT)s->gfx.args.size();
+    static const char* kind[] = {"-", "T", "C", "CBV", "SRV", "UAV"};
+    std::string line;
+    char buf[64];
+    int bad = 0;
+    for (UINT i = 0; i < np; i++) {
+        const RootArg* a = i < s->gfx.args.size() ? &s->gfx.args[i] : nullptr;
+        if (!a || a->kind == RootArg::None) {
+            snprintf(buf, sizeof buf, " %u:UNSET", i);
+            bad++;
+        } else if (a->kind == RootArg::Consts) {
+            snprintf(buf, sizeof buf, " %u:C[%zu]", i, a->consts.size());
+        } else {
+            snprintf(buf, sizeof buf, " %u:%s=%llx", i, kind[a->kind], (unsigned long long)a->value);
+            if (!a->value) bad++;
+        }
+        line += buf;
+    }
+    Log("WATCH %s ms=%s ps=%s rs=%p n=%llu params=%u zero_or_unset=%d:%s", path, e->ms.c_str(), e->ps.c_str(),
+        (void*)e->rs, (unsigned long long)n, np, bad, line.c_str());
+}
+
+// ---------------------------------------------------------------------------------------------
+// MESHEMU_BATCH=1 (10 Dec 2026). Every emulated draw was cs -> barrier -> draw on one scratch buffer: on Pascal each
+// switch between compute and graphics and each barrier drains the GPU, and ~7000 mesh draws a frame made the
+// emulation ~55% of the GPU's time (profile: 17 us cs + 7 us draw per draw, mostly waiting). Now direct DispatchMesh
+// calls are held per list, each at its own scratch base (the converted shaders address scratch relative to the root
+// UAV/SRV, so a shifted base is a separate copy of the layout), and recorded together when the list does anything
+// else: all their cs, one barrier, all their draws. Every command-list method that is not tracked state goes through
+// a thunk (stubs.asm) that flushes first, so the order the app sees is kept.
+// ---------------------------------------------------------------------------------------------
+
+static thread_local bool tls_inFlush = false;
+constexpr UINT kBatchMax = 256;
+static SlotTab t_clGen[96];
+static std::atomic<uint64_t> g_flushes{0}, g_batchedDraws{0}, g_flushBySlot[96];
+static std::atomic<uint64_t> g_qpcFlush{0}, g_qpcRecord{0};  // CPU time in FlushBatch / holding draws (QPC ticks)
+static inline uint64_t Qpc() {
+    LARGE_INTEGER t;
+    QueryPerformanceCounter(&t);
+    return (uint64_t)t.QuadPart;
+}
+
+static bool SameArg(const RootArg& a, const RootArg& b) {
+    return a.kind == b.kind && a.value == b.value && a.consts == b.consts;
+}
+
+static void SetGfxArg(List* self, UINT i, const RootArg& a) {
+    switch (a.kind) {
+    case RootArg::Table:
+        ((decltype(&Hk_GSetTable))OrigFor(t_clSetRoot[1], self))(self, i, D3D12_GPU_DESCRIPTOR_HANDLE{a.value});
+        break;
+    case RootArg::Consts:
+        ((decltype(&Hk_GSetCN))OrigFor(t_clSetRoot[5], self))(self, i, (UINT)a.consts.size(), a.consts.data(), 0);
+        break;
+    case RootArg::Cbv: ((decltype(&Hk_GSetCbv))OrigFor(t_clSetRoot[7], self))(self, i, a.value); break;
+    case RootArg::Srv: ((decltype(&Hk_GSetSrv))OrigFor(t_clSetRoot[9], self))(self, i, a.value); break;
+    case RootArg::Uav: ((decltype(&Hk_GSetUav))OrigFor(t_clSetRoot[11], self))(self, i, a.value); break;
+    default: break;
+    }
+}
+
+// Binds `to` on the graphics root; `from` is what is bound now (nullptr: unknown, set everything).
+static void ApplyGfx(List* self, const BindState* from, const BindState& to) {
+    if (!to.rs) return;
+    bool all = !from || from->rs != to.rs;
+    if (all) CL_ORIG(t_clSetGraphicsRootSignature, Hk_ClSetGraphicsRootSignature)(self, to.rs);
+    for (UINT i = 0; i < to.args.size(); i++) {
+        const RootArg& a = to.args[i];
+        if (a.kind == RootArg::None) continue;
+        if (all || i >= from->args.size() || !SameArg(from->args[i], a)) SetGfxArg(self, i, a);
+    }
+}
+
+// The snapshot of the app's graphics arguments for a draw being held (shared with the previous draw if unchanged).
+static UINT TakeSnap(ClState* s) {
+    if (s->nSnaps && s->snapVer == s->gfxVer) return s->nSnaps - 1;
+    if (s->snaps.size() <= s->nSnaps) s->snaps.emplace_back();
+    BindState& d = s->snaps[s->nSnaps];
+    d.rs = s->gfx.rs;
+    d.args.resize(s->gfx.args.size());
+    for (size_t i = 0; i < s->gfx.args.size(); i++) {  // element-wise: keeps the consts vectors' capacity
+        d.args[i].kind = s->gfx.args[i].kind;
+        d.args[i].value = s->gfx.args[i].value;
+        d.args[i].consts.assign(s->gfx.args[i].consts.begin(), s->gfx.args[i].consts.end());
+    }
+    s->snapVer = s->gfxVer;
+    return s->nSnaps++;
+}
+
+static bool Overlaps(const ClState* s, UINT64 a, UINT64 len) {
+    for (auto& r : s->used)
+        if (a < r.second && r.first < a + len) return true;
+    return false;
+}
+
+// A scratch base for `groups` groups of e that collides with nothing already in the batch (index range, vertex range,
+// DrawIndexed arguments). Fails when the batch has no room left below g_batchSpan.
+static bool AllocBase(ClState* s, const EmuPso* e, UINT64 groups, UINT64& out) {
+    const UINT64 seg[3][2] = {{0, groups * e->idxGroupBytes},
+                              {e->idxRegion, groups * e->vtxGroupBytes},
+                              {kDrawArgs, 32}};
+    // Start just past the previous draw, stepping by this draw's largest range: draws of one program then never
+    // collide, and the overlap check below (against every range in the batch) rarely moves b.
+    UINT64 step = (std::max)((std::max)(seg[0][1], seg[1][1]), (UINT64)32);
+    step = (step + 255) & ~255ull;
+    UINT64 b = s->nextBase;
+    for (int guard = 0; guard < 4096; guard++) {
+        bool moved = false;
+        for (auto& sg : seg) {
+            if (!sg[1]) continue;
+            for (auto& r : s->used) {
+                UINT64 a = b + sg[0];
+                if (a < r.second && r.first < a + sg[1]) {
+                    UINT64 nb = r.second > sg[0] ? r.second - sg[0] : 0;
+                    nb = (nb + 255) & ~255ull;
+                    if (nb <= b) nb = b + 256;
+                    b = nb;
+                    moved = true;
+                    break;
+                }
+            }
+            if (moved) break;
+        }
+        if (b > g_batchSpan) return false;
+        if (!moved) {
+            for (auto& sg : seg)
+                if (sg[1]) s->used.push_back({b + sg[0], b + sg[0] + sg[1]});
+            out = b;
+            s->nextBase = b + step;
+            return true;
+        }
+    }
+    return false;
+}
+
+// Records the held draws: every cs, one barrier, every draw; then the app's state as it was.
+static void FlushBatch(List* self, ClState* s, int why) {
+    if (s->batch.empty()) return;
+    bool outer = tls_inFlush;
+    tls_inFlush = true;
+    uint64_t qpc0 = Qpc();
+    g_flushes.fetch_add(1, std::memory_order_relaxed);
+    g_batchedDraws.fetch_add(s->batch.size(), std::memory_order_relaxed);
+    if (why >= 0 && why < 96) g_flushBySlot[why].fetch_add(1, std::memory_order_relaxed);
+    using DispatchFn = void(STDMETHODCALLTYPE*)(List*, UINT, UINT, UINT);
+    using DrawIdxFn = void(STDMETHODCALLTYPE*)(List*, UINT, UINT, UINT, INT, UINT);
+
+    auto ei = ORIG(t_clExecuteIndirect, self, decltype(&Hk_ClExecuteIndirect));
+    constexpr D3D12_RESOURCE_STATES kArgsRead =
+        D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    UINT64 prof = ProfBegin(self);
+    bool anyIndirect = false;
+    for (auto& it : s->batch) anyIndirect |= it.indirect;
+    if (!anyIndirect) ProfMark(self, prof, 3);  // no clamp phase: its timestamp = the start
+    if (anyIndirect) {
+        // Cut copies of the app's argument records: one tiny dispatch each, no barriers between them.
+        if (s->argsState != D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
+            D3D12_RESOURCE_BARRIER b = Transition(g_emu.args, s->argsState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            Barriers(self, 1, &b);
+            s->argsState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        }
+        SetPso(self, g_emu.clampPso);
+        CL_ORIG(t_clSetComputeRootSignature, Hk_ClSetComputeRootSignature)(self, g_emu.clampRs);
+        for (auto& it : s->batch) {
+            if (!it.indirect) continue;
+            ((decltype(&Hk_CSetC1))OrigFor(t_clSetRoot[2], self))(self, 0, it.cap, 0);
+            ((decltype(&Hk_CSetSrv))OrigFor(t_clSetRoot[8], self))(self, 1, it.src);
+            ((decltype(&Hk_CSetUav))OrigFor(t_clSetRoot[10], self))(self, 2, g_emu.argsVA + it.argsOff);
+            ((DispatchFn)ClVt(self, kClDispatch))(self, 1, 1, 1);
+        }
+        D3D12_RESOURCE_BARRIER b = Transition(g_emu.args, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kArgsRead);
+        Barriers(self, 1, &b);
+        s->argsState = kArgsRead;
+        ProfMark(self, prof, 3);
+    }
+    ToStates(self, s, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    ID3D12PipelineState* curCs = nullptr;
+    for (auto& it : s->batch) {
+        EmuPso* e = it.e;
+        if (e->cs != curCs) SetPso(self, curCs = e->cs);
+        BindAsCompute(self, e->computeRs, s->snaps[it.snap]);
+        ((decltype(&Hk_CSetUav))OrigFor(t_clSetRoot[10], self))(self, e->emuUav, g_emu.scratchVA + it.base);
+        ((decltype(&Hk_CSetSrv))OrigFor(t_clSetRoot[8], self))(self, e->emuArgs, it.dims);
+        ((decltype(&Hk_CSetCN))OrigFor(t_clSetRoot[4], self))(self, e->emuOff, kEmuOffDwords, it.o, 0);
+        if (it.indirect)
+            ei(self, g_emu.dispatchSig, 1, g_emu.args, it.argsOff, nullptr, 0);
+        else
+            ((DispatchFn)ClVt(self, kClDispatch))(self, it.n[0], it.n[1], it.n[2]);
+    }
+    ProfMark(self, prof, 1);
+
+    ToStates(self, s, kScratchRead);
+    CL_ORIG(t_clIASetPrimitiveTopology, Hk_ClIASetPrimitiveTopology)(self, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    const BindState* bound = &s->gfx;
+    ID3D12PipelineState* curGfx = nullptr;
+    using StencilFn = void(STDMETHODCALLTYPE*)(List*, UINT);
+    bool stencilKnown = s->hasStencil;
+    UINT stencilNow = s->stencil;
+    for (auto& it : s->batch) {
+        EmuPso* e = it.e;
+        const BindState& g = s->snaps[it.snap];
+        if (&g != bound) ApplyGfx(self, bound, g);
+        bound = &g;
+        if (it.hasStencil && (!stencilKnown || stencilNow != it.stencil)) {
+            ((StencilFn)OrigFor(t_clOMSetStencilRef, self))(self, it.stencil);
+            stencilKnown = true;
+            stencilNow = it.stencil;
+        }
+        if (e->gfx != curGfx) SetPso(self, curGfx = e->gfx);
+        D3D12_GPU_VIRTUAL_ADDRESS va = g_emu.scratchVA + it.base;
+        D3D12_INDEX_BUFFER_VIEW ibv = {va, e->idxRegion, DXGI_FORMAT_R32_UINT};
+        CL_ORIG(t_clIASetIndexBuffer, Hk_ClIASetIndexBuffer)(self, &ibv);
+        ((decltype(&Hk_GSetSrv))OrigFor(t_clSetRoot[9], self))(self, e->emuSrv, va);
+        ((decltype(&Hk_GSetSrv))OrigFor(t_clSetRoot[9], self))(self, e->emuArgs, it.dims);
+        ((decltype(&Hk_GSetCN))OrigFor(t_clSetRoot[5], self))(self, e->emuOff, kEmuOffDwords, it.o, 0);
+        if (it.indirect) {
+            // The cs wrote the DrawIndexed arguments at base + kDrawArgs; the cut record is the count (x == 0: none).
+            ei(self, g_emu.drawIndexedSig, 1, g_emu.scratch, it.base + kDrawArgs, g_emu.args, it.argsOff);
+        } else {
+            UINT draw = it.n[0] * it.n[1] * it.n[2] * e->maxPrims * 3;
+            ((DrawIdxFn)ClVt(self, kClDrawIndexedInstanced))(self, draw, 1, 0, 0, 0);
+        }
+    }
+    ProfMark(self, prof, 2);
+    ApplyGfx(self, bound, s->gfx);
+    if (s->hasStencil && (!stencilKnown || stencilNow != s->stencil)) ((StencilFn)OrigFor(t_clOMSetStencilRef, self))(self, s->stencil);
+    RestoreAfterEmu(self, s);
+    s->batch.clear();
+    s->used.clear();
+    s->nextBase = 0;
+    s->nSnaps = 0;
+    s->snapVer = 0;
+
+    g_qpcFlush.fetch_add(Qpc() - qpc0, std::memory_order_relaxed);
+    uint64_t f = g_flushes.load(std::memory_order_relaxed);
+    if ((f & 0x3fff) == 0) {
+        std::vector<std::pair<uint64_t, int>> top;
+        for (int i = 0; i < 96; i++)
+            if (uint64_t c = g_flushBySlot[i].load(std::memory_order_relaxed)) top.push_back({c, i});
+        std::sort(top.rbegin(), top.rend());
+        std::string t;
+        for (size_t i = 0; i < top.size() && i < 8; i++) t += " " + std::to_string(top[i].second) + ":" + std::to_string(top[i].first);
+        LARGE_INTEGER fq;
+        QueryPerformanceFrequency(&fq);
+        double us = 1e6 / double(fq.QuadPart), nd = double(g_batchedDraws.load());
+        Log("batch: %llu flushes, %llu draws, avg %.2f draws/flush; cpu per draw: hold %.2f us, flush %.2f us; "
+            "flushed by slot (slot:count)%s", (unsigned long long)f, (unsigned long long)g_batchedDraws.load(),
+            nd / f, g_qpcRecord.load() * us / nd, g_qpcFlush.load() * us / nd, t.c_str());
+    }
+    tls_inFlush = outer;
+}
+
+static void FlushIfPending(List* self, int why) {
+    if (!g_batch || tls_inFlush) return;
+    ClState* s = Cl(self);
+    if (!s->batch.empty()) FlushBatch(self, s, why);
+}
+
+// Called by every thunk before the original method runs.
+extern "C" void* ThunkPre(void* self, int slot) {
+    if (!tls_inFlush) {
+        ClState* s = Cl(self);
+        if (!s->batch.empty()) FlushBatch((List*)self, s, slot);
+    }
+    return OrigFor(t_clGen[slot], self);
+}
+extern "C" void* thunk_tbl[96];
 
 static void STDMETHODCALLTYPE Hk_ClDispatchMesh(List* self, UINT x, UINT y, UINT z) {
     ClState* s = Cl(self);
@@ -1511,6 +2074,12 @@ static void STDMETHODCALLTYPE Hk_ClDispatchMesh(List* self, UINT x, UINT y, UINT
                 (unsigned long long)g_skippedDispatchMesh.load());
         return;
     }
+    if (InList(g_skipPs, e->ps)) {
+        s->skipped++;
+        LOG_N(20, "SKIP_PS DispatchMesh ms=%s ps=%s", e->ms.c_str(), e->ps.c_str());
+        return;
+    }
+    WatchArgs(s, e, "direct", (UINT64)x * y * z);
     UINT64 groups = (UINT64)x * y * z;
     if (!groups) return;
     g_emulatedDirect.fetch_add(1);
@@ -1530,6 +2099,39 @@ static void STDMETHODCALLTYPE Hk_ClDispatchMesh(List* self, UINT x, UINT y, UINT
               e->maxGroups, (unsigned long long)((x + cx - 1) / cx) * ((y + cy - 1) / cy) * ((z + cz - 1) / cz),
               cx, cy, cz);
     }
+    if (g_batch && g_batchDirect && e->vtxGroupBytes) {
+        uint64_t q0 = Qpc();
+        for (UINT oz = 0; oz < z; oz += cz)
+            for (UINT oy = 0; oy < y; oy += cy)
+                for (UINT ox = 0; ox < x; ox += cx) {
+                    BatchItem it;
+                    it.e = e;
+                    it.n[0] = (std::min)(cx, x - ox);
+                    it.n[1] = (std::min)(cy, y - oy);
+                    it.n[2] = (std::min)(cz, z - oz);
+                    it.o[0] = ox;
+                    it.o[1] = oy;
+                    it.o[2] = oz;
+                    UINT64 g = (UINT64)it.n[0] * it.n[1] * it.n[2];
+                    if (s->batch.size() >= kBatchMax || !AllocBase(s, e, g, it.base)) {
+                        FlushBatch(self, s, 200);
+                        if (!AllocBase(s, e, g, it.base)) it.base = 0;  // alone in the batch: base 0 always fits
+                    }
+                    UINT slot = g_emu.uploadHead.fetch_add(1) % kUploadSlots;
+                    UINT* dims = g_emu.uploadPtr + slot * 4;
+                    dims[0] = it.n[0];
+                    dims[1] = it.n[1];
+                    dims[2] = it.n[2];
+                    it.dims = g_emu.upload->GetGPUVirtualAddress() + slot * 16;
+                    it.snap = TakeSnap(s);
+                    it.hasStencil = s->hasStencil;
+                    it.stencil = s->stencil;
+                    s->batch.push_back(std::move(it));
+                }
+        g_qpcRecord.fetch_add(Qpc() - q0, std::memory_order_relaxed);
+        return;
+    }
+    FlushIfPending(self, 201);
     using DispatchFn = void(STDMETHODCALLTYPE*)(List*, UINT, UINT, UINT);
     using DrawIdxFn = void(STDMETHODCALLTYPE*)(List*, UINT, UINT, UINT, INT, UINT);
     for (UINT oz = 0; oz < z; oz += cz)
@@ -1583,6 +2185,34 @@ static void EmulateIndirect(List* self, ClState* s, EmuPso* e, UINT argStride, U
                             UINT64 argsOff) {
     auto ei = ORIG(t_clExecuteIndirect, self, decltype(&Hk_ClExecuteIndirect));
     D3D12_GPU_VIRTUAL_ADDRESS argsVA = args->GetGPUVirtualAddress() + argsOff;
+    if (g_batch && g_batchIndirect && g_emu.clampPso && e->vtxGroupBytes) {
+        // Held like direct draws; the group count is only on the GPU, so each gets room for `cap` groups and a cut
+        // copy of its record (clampargs.hlsl) drives both its cs and its draw.
+        uint64_t q0 = Qpc();
+        UINT64 per = (UINT64)e->idxGroupBytes + e->vtxGroupBytes;
+        UINT cap = (UINT)(std::min)((UINT64)e->maxGroups, (std::max)((UINT64)64, kItemBudget / per));
+        for (UINT k = 0; k < maxCount; k++) {
+            g_emulatedIndirect.fetch_add(1);
+            BatchItem it;
+            it.e = e;
+            it.indirect = true;
+            it.cap = cap;
+            it.src = argsVA + (UINT64)k * argStride;
+            if (s->batch.size() >= kBatchMax || !AllocBase(s, e, cap, it.base)) {
+                FlushBatch(self, s, 202);
+                if (!AllocBase(s, e, cap, it.base)) it.base = 0;
+            }
+            it.argsOff = (UINT64)(g_emu.argsHead.fetch_add(1) % kArgsSlots) * 16;
+            it.dims = g_emu.argsVA + it.argsOff;
+            it.snap = TakeSnap(s);
+            it.hasStencil = s->hasStencil;
+            it.stencil = s->stencil;
+            s->batch.push_back(std::move(it));
+        }
+        g_qpcRecord.fetch_add(Qpc() - q0, std::memory_order_relaxed);
+        return;
+    }
+    FlushIfPending(self, 59);
     for (UINT k = 0; k < maxCount; k++) {
         g_emulatedIndirect.fetch_add(1);
         UINT64 off = argsOff + (UINT64)k * argStride;
@@ -1626,6 +2256,7 @@ static void STDMETHODCALLTYPE Hk_ClExecuteIndirect(List* self, ID3D12CommandSign
     }
     Cl(self)->trace(mesh ? 202 : 59);
     if (!mesh) {
+        FlushIfPending(self, 59);
         ORIG(t_clExecuteIndirect, self, decltype(&Hk_ClExecuteIndirect))(self, sig, maxCount, args, argsOff, count, countOff);
         return;
     }
@@ -1633,6 +2264,12 @@ static void STDMETHODCALLTYPE Hk_ClExecuteIndirect(List* self, ID3D12CommandSign
     EmuPso* e = FindEmu(s->pso);
     if (count) LOG_N(10, "ExecuteIndirect(DispatchMesh) with a count buffer is not supported; skipped");
     if (!g_skipAll && stride && maxCount && maxCount <= 64 && !count && EmuReady(self, s, e)) {
+        if (InList(g_skipPs, e->ps)) {
+            s->skipped++;
+            LOG_N(20, "SKIP_PS ExecuteIndirect ms=%s ps=%s", e->ms.c_str(), e->ps.c_str());
+            return;
+        }
+        WatchArgs(s, e, "indirect", maxCount);
         s->emuIndirect++;
         LOG_N(30, "ExecuteIndirect(DispatchMesh) emulated: ms=%s maxCount=%u", e->ms.c_str(), maxCount);
         EmulateIndirect(self, s, e, stride, maxCount, args, argsOff);
@@ -1662,6 +2299,7 @@ static const char* CodeName(uint16_t c) {
 }
 
 static HRESULT STDMETHODCALLTYPE Hk_ClClose(List* self) {
+    FlushIfPending(self, 9);
     {
         // The scratch buffer is shared by every list and each list starts tracking it as COMMON: leave it there.
         ClState* s = Cl(self);
@@ -1669,6 +2307,11 @@ static HRESULT STDMETHODCALLTYPE Hk_ClClose(List* self) {
             D3D12_RESOURCE_BARRIER b = Transition(g_emu.scratch, s->scratchState, D3D12_RESOURCE_STATE_COMMON);
             Barriers(self, 1, &b);
             s->scratchState = D3D12_RESOURCE_STATE_COMMON;
+        }
+        if (g_emu.args && s->argsState != D3D12_RESOURCE_STATE_COMMON) {
+            D3D12_RESOURCE_BARRIER b = Transition(g_emu.args, s->argsState, D3D12_RESOURCE_STATE_COMMON);
+            Barriers(self, 1, &b);
+            s->argsState = D3D12_RESOURCE_STATE_COMMON;
         }
     }
     HRESULT hr = ORIG(t_clClose, self, decltype(&Hk_ClClose))(self);
@@ -1719,6 +2362,28 @@ static void HookCommandList(void* obj, int type) {
     HookSlot(t_clIASetIndexBuffer, l, kClIASetIndexBuffer, (void*)&Hk_ClIASetIndexBuffer);
     HookSlot(t_clExecuteIndirect, l, kClExecuteIndirect, (void*)&Hk_ClExecuteIndirect);
     HookSlot(t_clDispatchMesh, l, kClDispatchMesh, (void*)&Hk_ClDispatchMesh);
+    if (g_batch) {
+        // Every other method that records work or state the held draws depend on flushes them first. Not thunked:
+        // IUnknown/object methods (0-8), the methods hooked above (tracked state), IASetVertexBuffers (44: the
+        // emulated draws read no vertex buffers) and the PIX markers (56-58).
+        int maxSlot = 79;
+        const IID* more[4] = {&__uuidof(ID3D12GraphicsCommandList7), &__uuidof(ID3D12GraphicsCommandList8),
+                              &__uuidof(ID3D12GraphicsCommandList9), &__uuidof(ID3D12GraphicsCommandList10)};
+        const int last[4] = {80, 81, 83, 85};
+        for (int i = 0; i < 4; i++) {
+            IUnknown* q = nullptr;
+            if (FAILED(l->QueryInterface(*more[i], (void**)&q))) break;
+            q->Release();
+            maxSlot = last[i];
+        }
+        static std::atomic<bool> said{false};
+        if (!said.exchange(true)) Log("batch: command-list thunks on slots 12..%d", maxSlot);
+        HookSlot(t_clOMSetStencilRef, l, 24, (void*)&Hk_ClOMSetStencilRef);
+        for (int slot = 12; slot <= maxSlot; slot++) {
+            bool tracked = slot == 20 || slot == 24 || slot == 25 || (slot >= 29 && slot <= 44) || (slot >= 56 && slot <= 59) || slot == 79;
+            if (!tracked) HookSlot(t_clGen[slot], l, slot, thunk_tbl[slot]);
+        }
+    }
     l->Release();
 }
 
@@ -1866,7 +2531,24 @@ static void Init(HMODULE self) {
     g_realSerializeRs = (PFN_D3D12_SERIALIZE_VERSIONED_ROOT_SIGNATURE)p_tbl[16];
     wchar_t skip[8] = {};
     g_skipAll = GetEnvironmentVariableW(L"MESHEMU_SKIP", skip, 8) && skip[0] == L'1';
-    Log("meshemu loaded (T1 instrumented build), real d3d12 at %p; MESHEMU_SKIP=%d", g_real, (int)g_skipAll);
+    char list[4096] = {};
+    if (GetEnvironmentVariableA("MESHEMU_WATCH_PS", list, sizeof list) < sizeof list) g_watchPs = list;
+    list[0] = 0;
+    if (GetEnvironmentVariableA("MESHEMU_SKIP_PS", list, sizeof list) < sizeof list) g_skipPs = list;
+    wchar_t bat[8] = {};
+    g_batch = GetEnvironmentVariableW(L"MESHEMU_BATCH", bat, 8) && bat[0] >= L'1' && bat[0] <= L'3';
+    g_batchDirect = bat[0] != L'3';
+    g_batchIndirect = bat[0] != L'2';
+    wchar_t mb[16] = {};
+    if (GetEnvironmentVariableW(L"MESHEMU_BATCH_MB", mb, 16)) {
+        int v = _wtoi(mb);
+        if (v >= 32 && v <= 2048) g_batchSpan = (UINT64)v << 20;
+    }
+    wchar_t nogs[8] = {};
+    g_noBaryGs = GetEnvironmentVariableW(L"MESHEMU_NO_BARY_GS", nogs, 8) && nogs[0] == L'1';
+    Log("meshemu loaded (T1 instrumented build + bary GS), real d3d12 at %p; MESHEMU_SKIP=%d WATCH_PS=%s SKIP_PS=%s "
+        "NO_BARY_GS=%d BATCH=%d (direct %d, indirect %d)", g_real, (int)g_skipAll, g_watchPs.c_str(), g_skipPs.c_str(),
+        (int)g_noBaryGs, (int)g_batch, (int)g_batchDirect, (int)g_batchIndirect);
 }
 
 BOOL WINAPI DllMain(HMODULE mod, DWORD reason, LPVOID) {
