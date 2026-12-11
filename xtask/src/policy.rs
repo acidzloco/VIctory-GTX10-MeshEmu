@@ -16,6 +16,10 @@ const MAX_ENCODED_RUN: usize = 512;
 
 const ALLOWED_EXTENSIONS: &[&str] = &[
     "rs", "toml", "md", "txt", "lock", "yml", "yaml", "json", "hlsl", "hlsli", "ps1", "cmd", "sh", "py",
+    // pascal-proxy-t1/proxy.cpp: the mesh-emulation proxy is hand-written C++ (the one file of ours in C++).
+    // Still subject to the size, text and encoded-run checks below, and to FORBIDDEN_MAGIC: a .cpp carrying
+    // game bytes (DXBC/DDS/PE) is still refused.
+    "cpp",
 ];
 const ALLOWED_NAMES: &[&str] = &[
     ".gitignore",
