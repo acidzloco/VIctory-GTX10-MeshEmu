@@ -84,3 +84,12 @@ Thumbs.db
 # What the F1 menu saved
 /victory-settings.txt
 /victory-settings.*.txt
+
+# Nested game data (the assets the policy forbids): the root-anchored rules above do not reach these,
+# so 4010 files under pascal-proxy/ were still untracked-but-visible to `cargo xtask policy`.
+pascal-proxy/meshemu/cache*/
+pascal-proxy/meshemu/dump/
+pascal-proxy/meshemu/*.exe
+pascal-proxy/meshemu/installed-dll
+pascal-proxy-t1/build-out.log
+pascal-proxy-t1/exports.cmd
