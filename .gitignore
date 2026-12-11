@@ -93,3 +93,9 @@ pascal-proxy/meshemu/*.exe
 pascal-proxy/meshemu/installed-dll
 pascal-proxy-t1/build-out.log
 pascal-proxy-t1/exports.cmd
+
+# Compiled shader blobs next to the proxy: regenerate with tools/mkheader.py from clampargs.hlsl, and
+# tools/extract-nullvs.py for the placeholder VS. Bytecode is not source and the policy refuses it.
+pascal-proxy-t1/clampargs.h
+pascal-proxy-t1/nullvs.h
+pascal-proxy-t1/*.dxil

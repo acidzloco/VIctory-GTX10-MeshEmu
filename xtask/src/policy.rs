@@ -20,6 +20,10 @@ const ALLOWED_EXTENSIONS: &[&str] = &[
     // Still subject to the size, text and encoded-run checks below, and to FORBIDDEN_MAGIC: a .cpp carrying
     // game bytes (DXBC/DDS/PE) is still refused.
     "cpp",
+    // The hand-written pieces that sit next to it and are text, not assets: the asm thunks, the .def export
+    // list, and the UI's bindings.ini. Each still goes through the size, text and encoded-run checks below,
+    // so a text extension cannot smuggle game bytes in.
+    "asm", "def", "ini",
 ];
 const ALLOWED_NAMES: &[&str] = &[
     ".gitignore",
