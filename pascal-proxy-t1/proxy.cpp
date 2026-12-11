@@ -830,6 +830,89 @@ static bool Lower16(const D3D12_SHADER_BYTECODE& bc, std::vector<char>& out) {
     return ok;
 }
 
+// --- attributeAtVertex lowering (pascal) ---------------------------------------------------------
+// 167 of the title's pixel shaders read an attribute per vertex (dx.op.attributeAtVertex, opcode 137). LARP
+// strips the Barycentrics flag so Pascal accepts those pipelines (dxil.dll reports "Flags declared=1075314704,
+// actual=1079509008" on the container it emits), but GP102 has no per-vertex attribute fetch: the first draw
+// reads address 0 and the device is removed. tools\aav_fix.py rewrites the calls as dx.op.loadInput and
+// re-signs with Microsoft's validator. The shader already recomputes the interpolation from SV_Barycentrics,
+// so the per-vertex terms become zero and the result is the hardware-interpolated value (flat until the
+// interpolation-mode flip lands, but correct enough to stop the fault).
+// The container carries no plain ASCII, so the proxy decides by shader id from tools\aav_ids.txt, never by
+// scanning bytes. A failure leaves the original shader in place and is remembered (cache\noaav\<id>.failed).
+static std::once_flag g_aavOnce;
+static std::unordered_set<std::string> g_aavIds;
+static bool AavWanted(const std::string& id) {
+    std::call_once(g_aavOnce, [] {
+        std::vector<char> t;
+        if (!ReadFileBytes(g_dir + L"tools\\aav_ids.txt", t)) return;
+        std::string s(t.begin(), t.end()), cur;
+        for (char c : s) {
+            if (c == '\n' || c == '\r' || c == ' ') {
+                if (cur.size() == 32) g_aavIds.insert(cur);
+                cur.clear();
+            } else {
+                cur += c;
+            }
+        }
+        if (cur.size() == 32) g_aavIds.insert(cur);
+        Log("aav: %zu shader ids listed in tools\\aav_ids.txt", g_aavIds.size());
+    });
+    return g_aavIds.count(id) != 0;
+}
+
+// Lowered shader for `id`, from cache or by running tools\aav_fix.py. False = keep the original.
+static bool LowerAav(const std::string& id, const std::vector<char>& ps, std::vector<char>& out) {
+    static std::mutex mu;
+    std::lock_guard<std::mutex> lk(mu);
+    std::wstring dst = g_dir + L"cache\\noaav\\" + Widen(id) + L".dxil";
+    if (ReadFileBytes(dst, out) && !out.empty()) return true;
+    std::wstring bad = g_dir + L"cache\\noaav\\" + Widen(id) + L".failed";
+    if (GetFileAttributesW(bad.c_str()) != INVALID_FILE_ATTRIBUTES) return false;
+    CreateDirectoryW((g_dir + L"cache\\noaav").c_str(), nullptr);
+    std::wstring in = g_dir + L"cache\\noaav\\" + Widen(id) + L".in.dxil";
+    if (!WriteFileBytes(in, ps.data(), ps.size())) {
+        if (GetFileAttributesW(in.c_str()) == INVALID_FILE_ATTRIBUTES) return false;
+    }
+    std::wstring tools = g_dir + L"tools\\";
+    SECURITY_ATTRIBUTES sa = {sizeof(sa), nullptr, TRUE};
+    HANDLE logf = CreateFileW((g_dir + L"convert.log").c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                              &sa, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    // `python` in the game's environment is not guaranteed (this rig's PATH only carries one inside the agent's
+    // venv), so try the system launcher first and fall back.
+    bool ok = false;
+    ULONGLONG t0 = GetTickCount64();
+    for (const wchar_t* interp : {L"py -3", L"python"}) {
+        std::wstring cmd = std::wstring(interp) + L" -I \"" + tools + L"aav_fix.py\" \"" + in + L"\" \"" + dst + L"\"";
+        STARTUPINFOW si = {sizeof(si)};
+        si.dwFlags = STARTF_USESTDHANDLES;
+        si.hStdOutput = si.hStdError = logf;
+        PROCESS_INFORMATION pi = {};
+        if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS,
+                            nullptr, tools.c_str(), &si, &pi)) {
+            LOG_N(3, "aav: could not start %ls (%lu)", interp, GetLastError());
+            continue;
+        }
+        WaitForSingleObject(pi.hProcess, 30000);
+        DWORD code = ~0u;
+        GetExitCodeProcess(pi.hProcess, &code);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        ok = code == 0 && ReadFileBytes(dst, out) && !out.empty();
+        Log("aav: %s %s via %ls (%llu ms)", ok ? "lowered" : "FAILED", id.c_str(), interp,
+            (unsigned long long)(GetTickCount64() - t0));
+        if (ok) break;
+        DeleteFileW(dst.c_str());
+    }
+    if (logf != INVALID_HANDLE_VALUE) CloseHandle(logf);
+    if (!ok) {
+        DeleteFileW(dst.c_str());
+        WriteFileBytes(bad, "", 0);
+    }
+    DeleteFileW(in.c_str());
+    return ok;
+}
+
 // Precache (meshemu-conv.exe only): every mesh shader in the game's pak that runs in VS mode is converted
 // ahead of time into precache\<ms>.cs10.dxil/.vs10.dxil/.meta10, which do not depend on the pixel shader, so
 // BuildEmu finds pipelines the game has never created before. --lower16 on GPUs without native 16-bit ops
@@ -1139,6 +1222,16 @@ static bool BuildEmu(EmuPso* e, ID3D12Device2* dev, const char** why) {
         *why = "compute PSO failed";
         return false;
     }
+    // attributeAtVertex lowering for the 167 shaders that use it (see LowerAav): the pair's PS is replaced
+    // before the pipeline is built, and the blob key carries _aav so the old bytes never come back from cache.
+    bool psAav = false;
+    if (!e->psBytes.empty() && AavWanted(e->ps)) {
+        std::vector<char> fixed;
+        if (LowerAav(e->ps, e->psBytes, fixed)) {
+            e->psBytes = fixed;
+            psAav = true;
+        }
+    }
     StreamBuilder b;
     b.raw(e->baseStream.data(), e->baseStream.size());
     if (!e->psBytes.empty())
@@ -1161,7 +1254,8 @@ static bool BuildEmu(EmuPso* e, ID3D12Device2* dev, const char** why) {
     b.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY, D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
     // The blob key covers the render state (baseStream) and whether the bary GS is in the stream: one (ms, ps)
     // pair can have several state variants, and a blob only matches the stream it was compiled from.
-    std::string gfxKey = e->ms + "_" + e->ps + "_" + StateHash(e->baseStream, e->rs, !gsBytes.empty());
+    std::string gfxKey =
+        e->ms + "_" + e->ps + "_" + StateHash(e->baseStream, e->rs, !gsBytes.empty()) + (psAav ? "_aav" : "");
     std::vector<char> gfxBlob;
     bool haveGfxBlob = !g_noPsoBlob && ReadBlob(gfxKey, false, gfxBlob);
     StreamBuilder bBlob = b;
@@ -1395,6 +1489,22 @@ static bool LowerStream16(const StreamView& sv, StreamBuilder& b, std::vector<st
 static HRESULT STDMETHODCALLTYPE Hk_CreateGraphicsPipelineState(ID3D12Device* self, const D3D12_GRAPHICS_PIPELINE_STATE_DESC* d,
                                                                 REFIID riid, void** out) {
     auto orig = ORIG(t_devCreateGraphicsPipelineState, self, decltype(&Hk_CreateGraphicsPipelineState));
+    // Proactive: Pascal ACCEPTS these pipelines and faults at draw time, so this cannot wait for FAILED.
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC aav = {};
+    std::vector<char> aavFixed;  // must outlive orig(): aav.PS points into it
+    if (d && d->PS.pShaderBytecode && d->PS.BytecodeLength) {
+        std::string id = ShaderId(d->PS);
+        if (AavWanted(id)) {
+            std::vector<char> src((const char*)d->PS.pShaderBytecode,
+                                  (const char*)d->PS.pShaderBytecode + d->PS.BytecodeLength);
+            if (LowerAav(id, src, aavFixed)) {
+                aav = *d;
+                aav.PS = {aavFixed.data(), aavFixed.size()};
+                aav.CachedPSO = {};  // a blob of the old PS would just be rejected (or worse, accepted)
+                d = &aav;
+            }
+        }
+    }
     HRESULT hr = orig(self, d, riid, out);
     if (FAILED(hr) && d) {
         D3D12_GRAPHICS_PIPELINE_STATE_DESC nd = *d;
@@ -1452,6 +1562,29 @@ static HRESULT STDMETHODCALLTYPE Hk_CreatePipelineState(ID3D12Device2* self, con
     }
     auto msBc = sv.shader(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS);
     if (!msBc) {
+        // A VS+PS pipeline whose pixel shader reads an attribute per vertex: swap in the lowered PS and drop any
+        // cached blob (the layer's blob belongs to the unlowered shader). Pascal accepts the original and faults
+        // at the first draw, so this runs before the first attempt, not as a retry.
+        if (auto ps = sv.shader(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS)) {
+            std::string psId = ShaderId(*ps);
+            if (AavWanted(psId)) {
+                std::vector<char> src((const char*)ps->pShaderBytecode,
+                                      (const char*)ps->pShaderBytecode + ps->BytecodeLength), fixed;
+                if (LowerAav(psId, src, fixed)) {
+                    StreamBuilder aavStream;
+                    for (auto& item : sv.items) {
+                        if (item.type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS)
+                            aavStream.add(item.type, D3D12_SHADER_BYTECODE{fixed.data(), fixed.size()});
+                        else if (item.type != D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO)
+                            aavStream.raw(item.ptr, item.size);
+                    }
+                    auto ad = aavStream.desc();
+                    HRESULT ahr = orig(self, &ad, riid, out);
+                    LOG_N(50, "aav: VS+PS pipeline with lowered ps=%s -> %08x", psId.c_str(), ahr);
+                    if (SUCCEEDED(ahr)) return ahr;
+                }
+            }
+        }
         HRESULT hr = orig(self, desc, riid, out);
         if (FAILED(hr)) {
             StreamBuilder b;
@@ -2172,15 +2305,27 @@ static void WatchArgs(ClState* s, EmuPso* e, const char* path, UINT64 n) {
             snprintf(buf, sizeof buf, " %u:UNSET", i);
             bad++;
         } else if (a->kind == RootArg::Consts) {
-            snprintf(buf, sizeof buf, " %u:C[%zu]", i, a->consts.size());
+            // The values, not just the count: a crash at address 0 in the first draw is decided by what the
+            // constants hold, and the count said nothing about that.
+            snprintf(buf, sizeof buf, " %u:C[%zu]=", i, a->consts.size());
+            line += buf;
+            for (size_t k = 0; k < a->consts.size() && k < 10; k++) {
+                snprintf(buf, sizeof buf, "%08x%s", a->consts[k], k + 1 < a->consts.size() ? "," : "");
+                line += buf;
+            }
+            bool allZero = true;
+            for (UINT v : a->consts) allZero &= (v == 0);
+            if (a->consts.empty() || allZero) bad++;
+            continue;
         } else {
             snprintf(buf, sizeof buf, " %u:%s=%llx", i, kind[a->kind], (unsigned long long)a->value);
             if (!a->value) bad++;
         }
         line += buf;
     }
-    Log("WATCH %s ms=%s ps=%s rs=%p n=%llu params=%u zero_or_unset=%d:%s", path, e->ms.c_str(), e->ps.c_str(),
-        (void*)e->rs, (unsigned long long)n, np, bad, line.c_str());
+    Log("WATCH %s ms=%s ps=%s rs=%p n=%llu params=%u prims=%u groups=%u emu(uav %d srv %d args %d off %d) "
+        "zero_or_unset=%d:%s", path, e->ms.c_str(), e->ps.c_str(), (void*)e->rs, (unsigned long long)n, np,
+        e->maxPrims, e->maxGroups, e->emuUav, e->emuSrv, e->emuArgs, e->emuOff, bad, line.c_str());
 }
 
 // ---------------------------------------------------------------------------------------------
